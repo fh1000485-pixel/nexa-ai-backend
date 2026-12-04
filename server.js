@@ -1,5 +1,6 @@
 const express = require("express");
 const cors = require("cors");
+const crypto = require("crypto");
 
 const app = express();
 
@@ -122,6 +123,7 @@ const tools = [
 
 const conversations = new Map();
 const CONVERSATION_TTL_MS = 15 * 60 * 1000;
+const MAX_HISTORY = 30;
 
 setInterval(() => {
   const now = Date.now();
@@ -145,4 +147,191 @@ function getToken(req) {
   return header.startsWith("Bearer ") ? header.slice(7) : "";
 }
 
-function authenticate(req, re
+function safeEqual(a, b) {
+  const bufA = Buffer.from(String(a));
+  const bufB = Buffer.from(String(b));
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function authenticate(req, res, next) {
+  if (!NEXA_APP_TOKEN) {
+    return res
+      .status(500)
+      .json({ error: "Server is missing NEXA_APP_TOKEN setting." });
+  }
+  const token = getToken(req) || req.headers["x-nexa-token"] || "";
+  if (!token || !safeEqual(token, NEXA_APP_TOKEN)) {
+    return res.status(401).json({ error: "Unauthorized" });
+  }
+  next();
+}
+
+function getConversation(id) {
+  let convoId = id && conversations.has(id) ? id : newId();
+  let convo = conversations.get(convoId);
+  if (!convo) {
+    convo = { messages: [], time: Date.now() };
+    conversations.set(convoId, convo);
+  }
+  convo.time = Date.now();
+  return { convoId, convo };
+}
+
+function trimHistory(convo) {
+  while (convo.messages.length > MAX_HISTORY) {
+    convo.messages.shift();
+  }
+  // history must not start with a tool result or an assistant tool call
+  while (
+    convo.messages.length > 0 &&
+    convo.messages[0].role !== "user"
+  ) {
+    convo.messages.shift();
+  }
+}
+
+async function callModel(messages) {
+  const response = await fetch(AI_BASE_URL + "/chat/completions", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: "Bearer " + AI_API_KEY
+    },
+    body: JSON.stringify({
+      model: AI_MODEL,
+      messages: [{ role: "system", content: SYSTEM_PROMPT }, ...messages],
+      tools: tools,
+      tool_choice: "auto",
+      temperature: 0.6,
+      max_tokens: 800
+    }),
+    signal: AbortSignal.timeout(45000)
+  });
+
+  const text = await response.text();
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch (e) {
+    throw new Error("AI provider returned invalid response.");
+  }
+  if (!response.ok) {
+    const msg =
+      (data && data.error && data.error.message) ||
+      "AI provider error " + response.status;
+    throw new Error(msg);
+  }
+  const message = data.choices && data.choices[0] && data.choices[0].message;
+  if (!message) {
+    throw new Error("AI provider returned no message.");
+  }
+  return message;
+}
+
+app.get("/", (req, res) => {
+  res.json({ ok: true, name: "NEXA AI backend" });
+});
+
+app.get("/health", (req, res) => {
+  res.json({
+    ok: true,
+    hasToken: Boolean(NEXA_APP_TOKEN),
+    hasAiKey: Boolean(AI_API_KEY),
+    model: AI_MODEL
+  });
+});
+
+app.post("/chat", authenticate, async (req, res) => {
+  try {
+    if (!AI_API_KEY) {
+      return res
+        .status(500)
+        .json({ error: "Server is missing AI_API_KEY setting." });
+    }
+
+    const body = req.body || {};
+    const userMessage = String(
+      body.message || body.text || body.prompt || ""
+    ).trim();
+    const conversationId = body.conversation_id || body.conversationId || "";
+    const actionResult = body.action_result || body.actionResult || null;
+
+    const { convoId, convo } = getConversation(conversationId);
+
+    if (actionResult && actionResult.tool_call_id) {
+      const result =
+        typeof actionResult.result === "string"
+          ? actionResult.result
+          : JSON.stringify(actionResult.result || {});
+      convo.messages.push({
+        role: "tool",
+        tool_call_id: String(actionResult.tool_call_id),
+        content: result.slice(0, 2000)
+      });
+    } else if (userMessage) {
+      convo.messages.push({
+        role: "user",
+        content: userMessage.slice(0, 4000)
+      });
+    } else {
+      return res.status(400).json({ error: "Message is required." });
+    }
+
+    trimHistory(convo);
+
+    const message = await callModel(convo.messages);
+    const toolCalls = Array.isArray(message.tool_calls)
+      ? message.tool_calls
+      : [];
+
+    if (toolCalls.length > 0) {
+      const call = toolCalls[0];
+      let args = {};
+      try {
+        args = JSON.parse(call.function.arguments || "{}");
+      } catch (e) {
+        args = {};
+      }
+
+      convo.messages.push({
+        role: "assistant",
+        content: message.content || null,
+        tool_calls: [call]
+      });
+
+      return res.json({
+        conversation_id: convoId,
+        reply: message.content || "",
+        action: {
+          id: call.id,
+          name: call.function.name,
+          args: args,
+          arguments: args
+        }
+      });
+    }
+
+    const reply = message.content || "";
+    convo.messages.push({ role: "assistant", content: reply });
+
+    return res.json({
+      conversation_id: convoId,
+      reply: reply,
+      action: null
+    });
+  } catch (err) {
+    console.error("Chat error:", err && err.message ? err.message : err);
+    return res
+      .status(500)
+      .json({ error: err && err.message ? err.message : "Server error" });
+  }
+});
+
+app.use((req, res) => {
+  res.status(404).json({ error: "Not found" });
+});
+
+app.listen(PORT, () => {
+  console.log("NEXA AI backend running on port " + PORT);
+});
